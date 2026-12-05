@@ -1,4 +1,3 @@
-using System.Net;
 using SecureTunnel.Client.Core.Configuration;
 using SecureTunnel.Client.Core.Models;
 using SecureTunnel.Client.Core.Security;
@@ -118,6 +117,14 @@ public sealed class WireGuardConfigTextParser : IClientConfigurationParser
             {
                 validation.AddError("Peer.AllowedIPs", "AllowedIPs contains an invalid IP/CIDR entry.");
             }
+            else if (candidates.Length > TunnelLimits.MaxAllowedIps)
+            {
+                validation.AddError("Peer.AllowedIPs", $"AllowedIPs has more than {TunnelLimits.MaxAllowedIps} entries.");
+            }
+            else if (candidates.Any(c => !HasAcceptablePrefix(c)))
+            {
+                validation.AddError("Peer.AllowedIPs", "AllowedIPs contains a range that is too broad (shorter than /8 for IPv4 or /16 for IPv6); list the protected networks instead.");
+            }
             else
             {
                 allowedIPs = candidates;
@@ -145,13 +152,13 @@ public sealed class WireGuardConfigTextParser : IClientConfigurationParser
         int? persistentKeepalive = null;
         if (peerValues.TryGetValue("PersistentKeepalive", out var keepaliveRaw) && !string.IsNullOrWhiteSpace(keepaliveRaw))
         {
-            if (int.TryParse(keepaliveRaw, out var parsedKeepalive) && parsedKeepalive >= 0)
+            if (int.TryParse(keepaliveRaw, out var parsedKeepalive) && parsedKeepalive is >= 0 and <= ushort.MaxValue)
             {
                 persistentKeepalive = parsedKeepalive;
             }
             else
             {
-                validation.AddError("Peer.PersistentKeepalive", "PersistentKeepalive must be a non-negative integer.");
+                validation.AddError("Peer.PersistentKeepalive", "PersistentKeepalive must be an integer between 0 and 65535.");
             }
         }
 
@@ -159,18 +166,22 @@ public sealed class WireGuardConfigTextParser : IClientConfigurationParser
         if (interfaceValues.TryGetValue("DNS", out var dnsRaw) && !string.IsNullOrWhiteSpace(dnsRaw))
         {
             dnsServers = dnsRaw.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).ToList();
+            if (dnsServers.Count > TunnelLimits.MaxDnsServers || dnsServers.Any(d => !TunnelLimits.TryParseAddress(d, out _)))
+            {
+                validation.AddError("Interface.DNS", $"DNS must list at most {TunnelLimits.MaxDnsServers} IP addresses.");
+            }
         }
 
         int? mtu = null;
         if (interfaceValues.TryGetValue("MTU", out var mtuRaw) && !string.IsNullOrWhiteSpace(mtuRaw))
         {
-            if (int.TryParse(mtuRaw, out var parsedMtu) && parsedMtu > 0)
+            if (int.TryParse(mtuRaw, out var parsedMtu) && parsedMtu is >= TunnelLimits.MinMtu and <= TunnelLimits.MaxMtu)
             {
                 mtu = parsedMtu;
             }
             else
             {
-                validation.AddError("Interface.MTU", "MTU must be a positive integer.");
+                validation.AddError("Interface.MTU", $"MTU must be an integer between {TunnelLimits.MinMtu} and {TunnelLimits.MaxMtu}.");
             }
         }
 
@@ -318,17 +329,24 @@ public sealed class WireGuardConfigTextParser : IClientConfigurationParser
             return false;
         }
 
-        if (!IPAddress.TryParse(parts[0], out _))
+        if (!TunnelLimits.TryParseAddress(parts[0], out var address))
         {
             return false;
         }
 
-        if (parts.Length == 2 && (!int.TryParse(parts[1], out var prefix) || prefix < 0 || prefix > 128))
+        if (parts.Length == 2 && (!int.TryParse(parts[1], out var prefix) || prefix < 0 || prefix > (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? 32 : 128)))
         {
             return false;
         }
 
         return true;
+    }
+
+    private static bool HasAcceptablePrefix(string cidr)
+    {
+        var parts = cidr.Split('/');
+        return parts.Length == 1 ||
+               (TunnelLimits.TryParseAddress(parts[0], out var address) && TunnelLimits.IsAcceptableRoutePrefix(address.AddressFamily, int.Parse(parts[1])));
     }
 
     /// <summary>

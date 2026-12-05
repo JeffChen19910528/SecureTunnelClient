@@ -1,7 +1,9 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using SecureTunnel.Client.Core.Configuration;
 using SecureTunnel.Client.Core.Models;
 using SecureTunnel.Client.Core.Security;
 
@@ -21,23 +23,31 @@ public sealed class WireGuardNtTunnel : IWireGuardNativeTunnel, IDisposable
     private const uint ErrorMoreData = 234;
     private static readonly TimeSpan NetshTimeout = TimeSpan.FromSeconds(10);
 
-    private readonly object _gate = new();
-    private readonly Dictionary<string, IntPtr> _adapters = new(StringComparer.OrdinalIgnoreCase);
+    // One lock per adapter: bringing one tunnel up (netsh can take seconds) must not block status queries for others.
+    private readonly ConcurrentDictionary<string, object> _locks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, IntPtr> _adapters = new(StringComparer.OrdinalIgnoreCase);
 
+    private object LockFor(string adapterName) => _locks.GetOrAdd(adapterName, _ => new object());
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.ApplicationDirectory | DllImportSearchPath.System32)]
     [DllImport(Dll, SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern IntPtr WireGuardCreateAdapter(string name, string tunnelType, ref Guid requestedGuid);
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.ApplicationDirectory | DllImportSearchPath.System32)]
     [DllImport(Dll, SetLastError = true)]
     private static extern void WireGuardCloseAdapter(IntPtr adapter);
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.ApplicationDirectory | DllImportSearchPath.System32)]
     [DllImport(Dll, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool WireGuardSetConfiguration(IntPtr adapter, byte[] config, uint bytes);
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.ApplicationDirectory | DllImportSearchPath.System32)]
     [DllImport(Dll, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool WireGuardGetConfiguration(IntPtr adapter, byte[]? config, ref uint bytes);
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.ApplicationDirectory | DllImportSearchPath.System32)]
     [DllImport(Dll, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool WireGuardSetAdapterState(IntPtr adapter, int state);
@@ -84,13 +94,20 @@ public sealed class WireGuardNtTunnel : IWireGuardNativeTunnel, IDisposable
             return new NativeTunnelResult(false, "InvalidConfiguration", ex.Message);
         }
 
+        // Re-checked here for configurations stored before the importer enforced these limits.
+        if (allowed.Any(n => !TunnelLimits.IsAcceptableRoutePrefix(n.BaseAddress.AddressFamily, n.PrefixLength)) ||
+            (configuration.DnsServers?.Any(d => !TunnelLimits.TryParseAddress(d, out _)) ?? false))
+        {
+            return new NativeTunnelResult(false, "InvalidConfiguration", "AllowedIPs contains a range that is too broad, or DNS is not an IP address. Import the configuration again.");
+        }
+
         if (allowed.Any(n => n.PrefixLength == 0))
         {
             // A full tunnel needs an endpoint-bypass route to avoid routing the handshake into the tunnel.
             return new NativeTunnelResult(false, "FullTunnelUnsupported", "AllowedIPs of 0.0.0.0/0 or ::/0 are not supported; list the protected networks instead.");
         }
 
-        lock (_gate)
+        lock (LockFor(adapterName))
         {
             if (_adapters.ContainsKey(adapterName))
             {
@@ -142,9 +159,9 @@ public sealed class WireGuardNtTunnel : IWireGuardNativeTunnel, IDisposable
 
     public NativeTunnelResult Down(string adapterName)
     {
-        lock (_gate)
+        lock (LockFor(adapterName))
         {
-            if (_adapters.Remove(adapterName, out var adapter))
+            if (_adapters.TryRemove(adapterName, out var adapter))
             {
                 WireGuardCloseAdapter(adapter); // removes the adapter and its routes
             }
@@ -155,7 +172,7 @@ public sealed class WireGuardNtTunnel : IWireGuardNativeTunnel, IDisposable
 
     public NativeTunnelSnapshot? Query(string adapterName)
     {
-        lock (_gate)
+        lock (LockFor(adapterName))
         {
             if (!_adapters.TryGetValue(adapterName, out var adapter))
             {
@@ -182,14 +199,9 @@ public sealed class WireGuardNtTunnel : IWireGuardNativeTunnel, IDisposable
 
     public void Dispose()
     {
-        lock (_gate)
+        foreach (var name in _adapters.Keys)
         {
-            foreach (var adapter in _adapters.Values)
-            {
-                WireGuardCloseAdapter(adapter);
-            }
-
-            _adapters.Clear();
+            Down(name);
         }
     }
 

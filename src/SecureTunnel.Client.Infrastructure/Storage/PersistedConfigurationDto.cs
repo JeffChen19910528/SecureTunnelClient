@@ -12,6 +12,7 @@ namespace SecureTunnel.Client.Infrastructure.Storage;
 internal sealed class PersistedConfigurationDto
 {
     public required string ClientId { get; init; }
+    public string? OwnerSid { get; init; }
     public string? PeerId { get; init; }
     public required string GatewayName { get; init; }
     public required string GatewayEndpoint { get; init; }

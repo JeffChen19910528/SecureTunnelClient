@@ -18,6 +18,9 @@ public sealed class Installer
     private const string UninstallKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\SecureTunnelConnect";
     private static readonly TimeSpan ServiceTimeout = TimeSpan.FromSeconds(30);
 
+    // Full path: this runs elevated, often from Downloads, where a planted "sc.exe" would otherwise win.
+    private static readonly string ScExe = Path.Combine(Environment.SystemDirectory, "sc.exe");
+
     private readonly SetupLog _log;
     private readonly string _version;
 
@@ -34,6 +37,8 @@ public sealed class Installer
     private string ConnectDir => Path.Combine(_installRoot, "Connect");
     private string SetupDir => Path.Combine(_installRoot, "Setup");
     private string AgentExe => Path.Combine(AgentDir, "SecureTunnel.Client.Agent.exe");
+    // The path contains spaces; unquoted, Windows would also try "C:\Program.exe".
+    private string QuotedAgentExe => $"\"{AgentExe}\"";
     private string ConnectExe => Path.Combine(ConnectDir, "SecureTunnel.Connect.exe");
     private string InstalledSetupExe => Path.Combine(SetupDir, "SecureTunnelSetup.exe");
     private string ConfigsDir => Path.Combine(_dataRoot, "Agent", "configs");
@@ -44,8 +49,9 @@ public sealed class Installer
 
     public int RelaunchFromTemp(SetupOptions options)
     {
-        var tempDir = Path.Combine(Path.GetTempPath(), "SecureTunnelSetup-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(tempDir);
+        // Not the user's %TEMP%: unelevated processes can write there and could swap the copy before it runs elevated.
+        var tempDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp", "SecureTunnelSetup-" + Guid.NewGuid().ToString("N"));
+        new DirectoryInfo(tempDir).Create(AdministratorsOnly());
         var copy = Path.Combine(tempDir, "SecureTunnelSetup.exe");
         File.Copy(Environment.ProcessPath!, copy);
 
@@ -97,7 +103,7 @@ public sealed class Installer
         if (ServiceExists())
         {
             _log.Step("Removing the SecureTunnel Agent service");
-            var (code, output) = ProcessTools.Run("sc.exe", "delete", ServiceName);
+            var (code, output) = ProcessTools.Run(ScExe, "delete", ServiceName);
             if (code != 0 && code != 1060 && code != 1072)
             {
                 throw new InvalidOperationException($"Could not remove the service (sc delete exit {code}): {output}");
@@ -165,35 +171,100 @@ public sealed class Installer
 
     private void ProvisionDataDirectory()
     {
+        // Any user may create folders under %ProgramData%, so this tree may have been prepared by someone else:
+        // refuse links, take ownership and replace the permissions from the top down.
+        var root = new DirectoryInfo(_dataRoot);
+        root.Create();
+        Secure(root, AdministratorsOnly(usersMayRead: true));
+
+        var agent = root.CreateSubdirectory("Agent");
+        Secure(agent, AdministratorsOnly()); // Holds encrypted private keys.
         Directory.CreateDirectory(ConfigsDir);
-        // Holds encrypted private keys: only SYSTEM and Administrators may touch it.
+        ResetChildren(agent, new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
+    }
+
+    private static void Secure(DirectoryInfo directory, DirectorySecurity security)
+    {
+        RefuseLink(directory);
+        directory.SetAccessControl(security);
+    }
+
+    /// <summary>Gives everything below an already secured directory to <paramref name="owner"/> and leaves only inherited permissions.</summary>
+    private static void ResetChildren(DirectoryInfo directory, SecurityIdentifier owner)
+    {
+        foreach (var child in directory.EnumerateFileSystemInfos())
+        {
+            RefuseLink(child);
+            if (child is DirectoryInfo sub)
+            {
+                var security = sub.GetAccessControl();
+                MakeInheritOnly(security, owner);
+                sub.SetAccessControl(security);
+                ResetChildren(sub, owner);
+            }
+            else if (child is FileInfo file)
+            {
+                var security = file.GetAccessControl();
+                MakeInheritOnly(security, owner);
+                file.SetAccessControl(security);
+            }
+        }
+    }
+
+    private static void MakeInheritOnly(FileSystemSecurity security, SecurityIdentifier owner)
+    {
+        security.SetOwner(owner);
+        security.SetAccessRuleProtection(isProtected: false, preserveInheritance: false);
+        foreach (FileSystemAccessRule rule in security.GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier)))
+        {
+            security.RemoveAccessRuleSpecific(rule);
+        }
+    }
+
+    private static void RefuseLink(FileSystemInfo item)
+    {
+        if (item.Attributes.HasFlag(FileAttributes.ReparsePoint))
+        {
+            throw new InvalidOperationException($"'{item.FullName}' is a link. Remove it and run the setup again.");
+        }
+    }
+
+    private static DirectorySecurity AdministratorsOnly(bool usersMayRead = false)
+    {
         var security = new DirectorySecurity();
+        security.SetOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        const InheritanceFlags inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
         foreach (var sid in new[] { WellKnownSidType.LocalSystemSid, WellKnownSidType.BuiltinAdministratorsSid })
         {
             security.AddAccessRule(new FileSystemAccessRule(
-                new SecurityIdentifier(sid, null), FileSystemRights.FullControl,
-                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+                new SecurityIdentifier(sid, null), FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
         }
 
-        new DirectoryInfo(Path.Combine(_dataRoot, "Agent")).SetAccessControl(security);
+        if (usersMayRead)
+        {
+            security.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null), FileSystemRights.ReadAndExecute, inherit, PropagationFlags.None, AccessControlType.Allow));
+        }
+
+        return security;
     }
 
     private void ConfigureService(bool exists)
     {
         _log.Step(exists ? "Updating the SecureTunnel Agent service" : "Registering the SecureTunnel Agent service");
         var (code, output) = exists
-            ? ProcessTools.Run("sc.exe", "config", ServiceName, "binPath=", AgentExe, "start=", "auto")
-            : ProcessTools.Run("sc.exe", "create", ServiceName, "binPath=", AgentExe, "start=", "auto", "obj=", "LocalSystem", "DisplayName=", "SecureTunnel Agent");
+            ? ProcessTools.Run(ScExe, "config", ServiceName, "binPath=", QuotedAgentExe, "start=", "auto")
+            : ProcessTools.Run(ScExe, "create", ServiceName, "binPath=", QuotedAgentExe, "start=", "auto", "obj=", "LocalSystem", "DisplayName=", "SecureTunnel Agent");
         if (code != 0)
         {
             throw new InvalidOperationException($"sc.exe could not register the service (exit {code}): {output}");
         }
 
-        ProcessTools.Run("sc.exe", "description", ServiceName,
+        ProcessTools.Run(ScExe, "description", ServiceName,
             "Runs the WireGuard connection for SecureTunnel Connect. Talks to the app only over a restricted local Named Pipe.");
         // Restart after the first two failures, then leave it alone.
-        ProcessTools.Run("sc.exe", "failure", ServiceName, "reset=", "86400", "actions=", "restart/5000/restart/5000/none/0");
+        ProcessTools.Run(ScExe, "failure", ServiceName, "reset=", "86400", "actions=", "restart/5000/restart/5000/none/0");
     }
 
     private void CopySelf()

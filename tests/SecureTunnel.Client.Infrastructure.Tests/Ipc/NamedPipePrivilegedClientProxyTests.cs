@@ -15,9 +15,11 @@ namespace SecureTunnel.Client.Infrastructure.Tests.Ipc;
 /// </summary>
 public class NamedPipePrivilegedClientProxyTests
 {
-    private static async Task RunFakeServerOnceAsync(PipeResponseEnvelope response, TaskCompletionSource ready)
+    private readonly string _pipeName = $"SecureTunnelClientAgent.Test.{Guid.NewGuid():N}";
+
+    private async Task RunFakeServerOnceAsync(PipeResponseEnvelope response, TaskCompletionSource ready)
     {
-        using var server = new NamedPipeServerStream(PipeProtocol.PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        using var server = new NamedPipeServerStream(_pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
         ready.SetResult();
         await server.WaitForConnectionAsync();
 
@@ -25,7 +27,7 @@ public class NamedPipePrivilegedClientProxyTests
         await PipeFraming.WriteFrameAsync(server, JsonSerializer.Serialize(response, PipeJsonOptions.Default), CancellationToken.None);
     }
 
-    [PipeFact]
+    [Fact]
     public async Task Connect_Success()
     {
         var ready = new TaskCompletionSource();
@@ -34,7 +36,7 @@ public class NamedPipePrivilegedClientProxyTests
             ready);
         await ready.Task;
 
-        var proxy = new NamedPipePrivilegedClientProxy();
+        var proxy = new NamedPipePrivilegedClientProxy(_pipeName, _ => true);
         var result = await proxy.ConnectAsync("client-1", CancellationToken.None);
         await serverTask;
 
@@ -42,7 +44,7 @@ public class NamedPipePrivilegedClientProxyTests
         Assert.Equal("Connecting", result.ObservedState?.ToString());
     }
 
-    [PipeFact]
+    [Fact]
     public async Task Disconnect_Success()
     {
         var ready = new TaskCompletionSource();
@@ -51,14 +53,14 @@ public class NamedPipePrivilegedClientProxyTests
             ready);
         await ready.Task;
 
-        var proxy = new NamedPipePrivilegedClientProxy();
+        var proxy = new NamedPipePrivilegedClientProxy(_pipeName, _ => true);
         var result = await proxy.DisconnectAsync("client-1", CancellationToken.None);
         await serverTask;
 
         Assert.True(result.Success);
     }
 
-    [PipeFact]
+    [Fact]
     public async Task Status_Success()
     {
         var ready = new TaskCompletionSource();
@@ -67,7 +69,7 @@ public class NamedPipePrivilegedClientProxyTests
             ready);
         await ready.Task;
 
-        var proxy = new NamedPipePrivilegedClientProxy();
+        var proxy = new NamedPipePrivilegedClientProxy(_pipeName, _ => true);
         var result = await proxy.GetStatusAsync("client-1", CancellationToken.None);
         await serverTask;
 
@@ -75,7 +77,7 @@ public class NamedPipePrivilegedClientProxyTests
         Assert.Equal(Core.Models.ClientState.Connected, result.ObservedState);
     }
 
-    [PipeFact]
+    [Fact]
     public async Task InvalidConfiguration_Propagates()
     {
         var ready = new TaskCompletionSource();
@@ -84,7 +86,7 @@ public class NamedPipePrivilegedClientProxyTests
             ready);
         await ready.Task;
 
-        var proxy = new NamedPipePrivilegedClientProxy();
+        var proxy = new NamedPipePrivilegedClientProxy(_pipeName, _ => true);
         var result = await proxy.ValidateConfigurationAsync("not a real config", CancellationToken.None);
         await serverTask;
 
@@ -92,16 +94,39 @@ public class NamedPipePrivilegedClientProxyTests
         Assert.Equal("InvalidConfiguration", result.ErrorCode);
     }
 
-    [PipeFact]
+    [Fact]
     public async Task ServiceNotRunning_ReturnsServiceUnavailable()
     {
         // No fake server is started at all - this is the "service isn't
         // running" scenario.
-        var proxy = new NamedPipePrivilegedClientProxy();
+        var proxy = new NamedPipePrivilegedClientProxy(_pipeName, _ => true);
 
         var result = await proxy.GetStatusAsync("client-1", CancellationToken.None);
 
         Assert.False(result.Success);
         Assert.Equal(Core.WireGuard.WireGuardOutcome.ServiceUnavailable, result.Outcome);
+    }
+
+    [Fact]
+    public async Task PipeNotCreatedByTheService_NothingIsSent()
+    {
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        if (new System.Security.Principal.WindowsPrincipal(identity).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator))
+        {
+            return; // an elevated test run owns pipes as Administrators, which is legitimately trusted
+        }
+
+        using var squatter = new NamedPipeServerStream(_pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        var received = Task.Run(async () =>
+        {
+            await squatter.WaitForConnectionAsync();
+            return await squatter.ReadAsync(new byte[16]);
+        });
+        var proxy = new NamedPipePrivilegedClientProxy(_pipeName, NamedPipePrivilegedClientProxy.IsOwnedByServiceAccount);
+
+        var result = await proxy.ValidateConfigurationAsync("[Interface]\nPrivateKey = secret", CancellationToken.None);
+
+        Assert.Equal("UntrustedService", result.ErrorCode);
+        Assert.Equal(0, await received.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 }

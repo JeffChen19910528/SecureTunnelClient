@@ -19,6 +19,13 @@ public sealed class ClientConfiguration
 {
     public required string ClientId { get; init; }
 
+    /// <summary>
+    /// Windows SID of the account that imported this configuration through the Agent. Only that account and
+    /// administrators may use it. Null for configurations stored by earlier releases (usable by any local user until
+    /// re-imported).
+    /// </summary>
+    public string? OwnerSid { get; set; }
+
     public string? PeerId { get; init; }
 
     public required string GatewayName { get; init; }

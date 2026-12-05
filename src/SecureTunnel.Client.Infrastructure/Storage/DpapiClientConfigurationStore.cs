@@ -43,11 +43,17 @@ public sealed class DpapiClientConfigurationStore : IClientConfigurationStore
 
     public Task<StoreResult> SaveAsync(ClientConfiguration configuration, SensitiveString privateKey, CancellationToken cancellationToken)
     {
+        if (!ClientIdRules.IsValid(configuration.ClientId))
+        {
+            return Task.FromResult(StoreResult.Fail(StorageErrorCodes.AtomicWriteFailed, "The client id is not valid."));
+        }
+
         try
         {
             var dto = new PersistedConfigurationDto
             {
                 ClientId = configuration.ClientId,
+                OwnerSid = configuration.OwnerSid,
                 PeerId = configuration.PeerId,
                 GatewayName = configuration.GatewayName,
                 GatewayEndpoint = configuration.GatewayEndpoint,
@@ -73,7 +79,7 @@ public sealed class DpapiClientConfigurationStore : IClientConfigurationStore
 
             return Task.FromResult(StoreResult.Ok());
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
         {
             return Task.FromResult(StoreResult.Fail(StorageErrorCodes.AtomicWriteFailed, "Failed to save configuration to secure storage."));
         }
@@ -81,6 +87,11 @@ public sealed class DpapiClientConfigurationStore : IClientConfigurationStore
 
     public Task<LoadResult> LoadAsync(string clientId, CancellationToken cancellationToken)
     {
+        if (!ClientIdRules.IsValid(clientId))
+        {
+            return Task.FromResult(LoadResult.Fail(StorageErrorCodes.NotFound, "No stored configuration for this client."));
+        }
+
         var path = GetPath(clientId);
 
         if (!_fileWriter.Exists(path))
@@ -93,7 +104,7 @@ public sealed class DpapiClientConfigurationStore : IClientConfigurationStore
         {
             encryptedBytes = _fileWriter.ReadAllBytes(path);
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return Task.FromResult(LoadResult.Fail(StorageErrorCodes.CorruptedData, "Stored configuration could not be read."));
         }
@@ -118,7 +129,9 @@ public sealed class DpapiClientConfigurationStore : IClientConfigurationStore
             return Task.FromResult(LoadResult.Fail(StorageErrorCodes.CorruptedData, "Stored configuration is corrupted."));
         }
 
-        if (dto is null)
+        if (dto is null || dto.ClientId is null || dto.PrivateKey is null || dto.AllowedIPs is null ||
+            !Enum.TryParse<ConfigurationSource>(dto.ConfigurationSource, out var source) ||
+            !Enum.TryParse<ConfigurationStatus>(dto.Status, out var status))
         {
             return Task.FromResult(LoadResult.Fail(StorageErrorCodes.CorruptedData, "Stored configuration is corrupted."));
         }
@@ -126,6 +139,7 @@ public sealed class DpapiClientConfigurationStore : IClientConfigurationStore
         var configuration = new ClientConfiguration
         {
             ClientId = dto.ClientId,
+            OwnerSid = dto.OwnerSid,
             PeerId = dto.PeerId,
             GatewayName = dto.GatewayName,
             GatewayEndpoint = dto.GatewayEndpoint,
@@ -137,10 +151,10 @@ public sealed class DpapiClientConfigurationStore : IClientConfigurationStore
             PresharedKey = dto.PresharedKey is null ? null : new SensitiveString(dto.PresharedKey),
             AllowedIPs = dto.AllowedIPs,
             PersistentKeepalive = dto.PersistentKeepalive,
-            ConfigurationSource = Enum.Parse<ConfigurationSource>(dto.ConfigurationSource),
+            ConfigurationSource = source,
             ImportedAtUtc = dto.ImportedAtUtc,
             LastUsedAtUtc = dto.LastUsedAtUtc,
-            Status = Enum.Parse<ConfigurationStatus>(dto.Status)
+            Status = status
         };
 
         return Task.FromResult(LoadResult.Ok(configuration, new SensitiveString(dto.PrivateKey)));
@@ -148,13 +162,12 @@ public sealed class DpapiClientConfigurationStore : IClientConfigurationStore
 
     public Task<bool> DeleteAsync(string clientId, CancellationToken cancellationToken)
     {
-        var path = GetPath(clientId);
-        if (!_fileWriter.Exists(path))
+        if (!ClientIdRules.IsValid(clientId) || !_fileWriter.Exists(GetPath(clientId)))
         {
             return Task.FromResult(false);
         }
 
-        File.Delete(path);
+        File.Delete(GetPath(clientId));
         return Task.FromResult(true);
     }
 

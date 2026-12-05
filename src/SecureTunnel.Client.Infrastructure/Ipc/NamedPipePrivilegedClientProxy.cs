@@ -1,4 +1,5 @@
 using System.IO.Pipes;
+using System.Security.Principal;
 using System.Text.Json;
 using SecureTunnel.Client.Core.Client;
 using SecureTunnel.Client.Core.Client.Ipc;
@@ -18,6 +19,31 @@ namespace SecureTunnel.Client.Infrastructure.Ipc;
 /// </summary>
 public sealed class NamedPipePrivilegedClientProxy : IPrivilegedClientService
 {
+    private readonly string _pipeName;
+    private readonly Func<PipeStream, bool> _isTrustedServer;
+
+    public NamedPipePrivilegedClientProxy()
+        : this(PipeProtocol.PipeName, IsOwnedByServiceAccount)
+    {
+    }
+
+    public NamedPipePrivilegedClientProxy(string pipeName, Func<PipeStream, bool> isTrustedServer)
+    {
+        _pipeName = pipeName;
+        _isTrustedServer = isTrustedServer;
+    }
+
+    /// <summary>
+    /// Imported configuration text contains the private key, so it is only sent to a pipe created by the service
+    /// (SYSTEM) or an elevated administrator - not to a process that merely claimed the pipe name first.
+    /// </summary>
+    public static bool IsOwnedByServiceAccount(PipeStream pipe)
+    {
+        var owner = pipe.GetAccessControl().GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+        return owner is not null &&
+               (owner.IsWellKnown(WellKnownSidType.LocalSystemSid) || owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid));
+    }
+
     public Task<PrivilegedClientResult> ValidateConfigurationAsync(string rawConfigText, CancellationToken cancellationToken) =>
         SendAsync(new PipeRequestEnvelope("ValidateConfiguration", ClientId: string.Empty, rawConfigText), cancellationToken);
 
@@ -30,12 +56,13 @@ public sealed class NamedPipePrivilegedClientProxy : IPrivilegedClientService
     public Task<PrivilegedClientResult> GetStatusAsync(string clientId, CancellationToken cancellationToken) =>
         SendAsync(new PipeRequestEnvelope("Status", clientId, RawConfigText: null), cancellationToken);
 
-    private static async Task<PrivilegedClientResult> SendAsync(PipeRequestEnvelope request, CancellationToken cancellationToken)
+    private async Task<PrivilegedClientResult> SendAsync(PipeRequestEnvelope request, CancellationToken cancellationToken)
     {
         using var callCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         callCts.CancelAfter(TimeSpan.FromMilliseconds(PipeProtocol.ClientCallTimeoutMs));
 
-        await using var client = new NamedPipeClientStream(".", PipeProtocol.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+        // Identification: the service may learn who is calling but cannot act as the caller.
+        await using var client = new NamedPipeClientStream(".", _pipeName, PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
 
         try
         {
@@ -56,7 +83,17 @@ public sealed class NamedPipePrivilegedClientProxy : IPrivilegedClientService
 
         try
         {
+            if (!_isTrustedServer(client))
+            {
+                return new PrivilegedClientResult(false, WireGuardOutcome.AccessDenied, "UntrustedService", "The SecureTunnel Connect service could not be verified. Nothing was sent.", null);
+            }
+
             var requestJson = JsonSerializer.Serialize(request, PipeJsonOptions.Default);
+            if (System.Text.Encoding.UTF8.GetByteCount(requestJson) > PipeProtocol.MaxMessageSizeBytes)
+            {
+                return new PrivilegedClientResult(false, WireGuardOutcome.InvalidRequest, "InvalidRequest", "The configuration file is too large.", null);
+            }
+
             await PipeFraming.WriteFrameAsync(client, requestJson, callCts.Token);
 
             var responseJson = await PipeFraming.ReadFrameAsync(client, callCts.Token);
@@ -86,6 +123,10 @@ public sealed class NamedPipePrivilegedClientProxy : IPrivilegedClientService
         catch (OperationCanceledException)
         {
             return new PrivilegedClientResult(false, WireGuardOutcome.PipeConnectionFailed, "Timeout", "The request to the SecureTunnel Connect service timed out.", null);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return new PrivilegedClientResult(false, WireGuardOutcome.AccessDenied, "UntrustedService", "The SecureTunnel Connect service could not be verified.", null);
         }
         catch (IOException)
         {

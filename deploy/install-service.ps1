@@ -58,10 +58,14 @@ function Assert-ValidExecutablePath {
 }
 
 function New-RestrictedDataDirectory {
-    param([string]$Path)
+    param([string]$Path, [switch]$UsersMayRead)
 
     if (-not (Test-Path -LiteralPath $Path)) {
         New-Item -ItemType Directory -Path $Path -Force | Out-Null
+    }
+
+    if ((Get-Item -LiteralPath $Path -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        throw "'$Path' is a link. Remove it and run this script again."
     }
 
     # Least privilege: SYSTEM (the Agent's own identity) and
@@ -79,6 +83,11 @@ function New-RestrictedDataDirectory {
         "BUILTIN\Administrators", "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow")
     $acl.AddAccessRule($systemRule)
     $acl.AddAccessRule($adminRule)
+    if ($UsersMayRead) {
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+            "BUILTIN\Users", "ReadAndExecute", "ContainerInherit,ObjectInherit", "None", "Allow")))
+    }
+    $acl.SetOwner([System.Security.Principal.NTAccount]"BUILTIN\Administrators")
 
     Set-Acl -LiteralPath $Path -AclObject $acl
 }
@@ -105,13 +114,16 @@ if ($null -ne $existing) {
 
 if ($PSCmdlet.ShouldProcess($ServiceName, "Install Windows Service and provision data directories")) {
     try {
+        # Any user may create folders under %ProgramData%: lock the product tree from the top down.
+        New-RestrictedDataDirectory -Path (Split-Path -Parent $DataRoot) -UsersMayRead
+        New-RestrictedDataDirectory -Path $DataRoot
         New-RestrictedDataDirectory -Path $ConfigsDir
 
         New-Service `
             -Name $ServiceName `
             -DisplayName $DisplayName `
             -Description $Description `
-            -BinaryPathName $validatedPath `
+            -BinaryPathName "`"$validatedPath`"" `
             -StartupType Automatic `
             -ErrorAction Stop | Out-Null
 

@@ -4,6 +4,22 @@ namespace SecureTunnel.Client.Infrastructure.Tests.Configuration;
 
 public class WireGuardConfigTextParserTests
 {
+    [Theory]
+    [InlineData("0.0.0.0/1, 128.0.0.0/1", "1.1.1.1", false)]
+    [InlineData("::/1, 8000::/1", "1.1.1.1", false)]
+    [InlineData("1/32", "1.1.1.1", false)]
+    [InlineData("10.20.0.0/24", "evil.example.com", false)]
+    [InlineData("10.0.0.0/8, fd00::/16", "1.1.1.1, fd00::1", true)]
+    public void Parse_RouteAndDnsLimits(string allowedIps, string dns, bool accepted)
+    {
+        var key = Convert.ToBase64String(new byte[32]);
+        var text = $"[Interface]\nPrivateKey = {key}\nAddress = 10.0.0.2/32\nDNS = {dns}\n[Peer]\nPublicKey = {key}\nAllowedIPs = {allowedIps}\nEndpoint = vpn.example.com:51820\n";
+
+        var result = new SecureTunnel.Client.Infrastructure.Configuration.WireGuardConfigTextParser().Parse(text);
+
+        Assert.Equal(accepted, result.Success);
+    }
+
     // Test-fixture-only keys, generated locally for these tests. Never real
     // WireGuard key material.
     private const string PrivateKey = "hyCu4faV33FeOhqiRoy9bRSV30qH/XO0K98N3Mg7uD8=";

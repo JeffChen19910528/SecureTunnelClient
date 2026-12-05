@@ -25,7 +25,13 @@ builder.Services.AddSingleton<IProcessRunner, WireGuardProcessRunner>();
 // (or env Tunnel__Engine) to drive an installed WireGuard for Windows instead.
 if (string.Equals(builder.Configuration["Tunnel:Engine"], "WireGuardExe", StringComparison.OrdinalIgnoreCase))
 {
-    builder.Services.AddSingleton<IWireGuardClientService, WireGuardClientService>();
+    // Full path: a LocalSystem service must not pick up whatever "wireguard.exe" comes first on PATH.
+    var wireGuardExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WireGuard", "wireguard.exe");
+    builder.Services.AddSingleton<IWireGuardClientService>(services => new WireGuardClientService(
+        services.GetRequiredService<IProcessRunner>(),
+        services.GetRequiredService<IClientConfigurationParser>(),
+        services.GetRequiredService<IClientConfigurationStore>(),
+        wireGuardExe));
 }
 else
 {

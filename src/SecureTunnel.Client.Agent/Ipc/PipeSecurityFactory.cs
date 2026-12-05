@@ -15,8 +15,8 @@ namespace SecureTunnel.Client.Agent.Ipc;
 /// <c>BUILTIN\Users</c> and nobody could connect. Everyone not allowed above is already refused because no Allow
 /// entry exists for them.
 ///
-/// Any local user account can therefore issue pipe operations against the stored configuration; the pipe does
-/// not distinguish between users of the same PC.
+/// Any local user account can connect; which stored configurations it may use is decided per request from the
+/// caller's identity (see <see cref="Contracts.CallerIdentity"/>).
 /// </summary>
 public static class PipeSecurityFactory
 {
@@ -41,6 +41,13 @@ public static class PipeSecurityFactory
             new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, domainSid: null),
             PipeAccessRights.FullControl,
             AccessControlType.Allow));
+
+        // The server's own account must be able to create further instances of its pipe. As a service that is SYSTEM
+        // (already listed); this covers running the Agent from a console. Ordinary users get no CreateNewInstance.
+        using (var self = WindowsIdentity.GetCurrent())
+        {
+            security.AddAccessRule(new PipeAccessRule(self.User!, PipeAccessRights.FullControl, AccessControlType.Allow));
+        }
 
         security.AddAccessRule(new PipeAccessRule(
             new SecurityIdentifier(WellKnownSidType.AnonymousSid, domainSid: null),

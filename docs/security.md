@@ -13,8 +13,10 @@ The app talks to the Agent only through a local **Named Pipe**. The Agent accept
 
 - Allowed: `BUILTIN\Users` (read/write), `SYSTEM` and `BUILTIN\Administrators` (full control).
 - Denied: `ANONYMOUS LOGON` and `NT AUTHORITY\NETWORK`, so remote and anonymous callers cannot connect.
-- Messages are size-limited and time-limited; the pipe name is fixed and cannot be chosen by a caller.
-- Any local user account on the PC can use the pipe. On a shared PC, anyone who can log in can connect with the configuration that is stored.
+- Messages are size-limited and time-limited (5 s to send a request or read the reply); the pipe name is fixed and cannot be chosen by a caller.
+- Requests are served concurrently by a fixed pool of pipe instances. The service never releases the pipe name while running, and the app sends nothing unless the pipe is owned by SYSTEM or Administrators, so another process cannot pose as the service to collect an imported key.
+- Any local user account can connect, but a stored configuration may only be used or replaced by the account that imported it, or by an elevated administrator. The Agent determines the caller from the pipe itself. Configurations stored by earlier releases have no owner and stay usable by any local user until they are imported again.
+- A client id must be a plain token (letters, digits, `-`, `_`), so it cannot point outside the configuration folder.
 
 ## Secrets
 
@@ -27,7 +29,7 @@ The app talks to the Agent only through a local **Named Pipe**. The Agent accept
 - The status "Connected" is reported only after a WireGuard handshake was observed (and it falls back if the last handshake is stale).
 - The virtual adapter lives only while the Agent holds it: disconnecting, stopping the service or a crash removes it.
 - Only the networks in `AllowedIPs` are routed through the tunnel. What you may reach inside them is enforced by the Gateway firewall, not by this client.
-- Full-tunnel configurations (`0.0.0.0/0`, `::/0`) are rejected.
+- Full-tunnel configurations (`0.0.0.0/0`, `::/0`) are rejected by the built-in engine. Ranges shorter than /8 (IPv4) or /16 (IPv6), which could imitate a full tunnel, are rejected at import. `DNS` entries must be IP addresses.
 
 ## Bundled component
 

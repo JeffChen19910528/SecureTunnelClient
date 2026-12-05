@@ -37,6 +37,11 @@ public sealed class ClientAgentServiceFoundation : IPrivilegedOperationHandler
             return new PrivilegedResponse(false, WireGuardOutcome.InvalidConfiguration, loaded.ErrorCode, loaded.Message, null);
         }
 
+        if (!MayUse(request, loaded.Configuration))
+        {
+            return Denied();
+        }
+
         var result = await _wireGuardClientService.ConnectAsync(loaded.Configuration, cancellationToken);
         return new PrivilegedResponse(result.Success, result.Outcome, result.ErrorCode, result.UserSafeMessage, null);
     }
@@ -49,6 +54,11 @@ public sealed class ClientAgentServiceFoundation : IPrivilegedOperationHandler
             return new PrivilegedResponse(false, WireGuardOutcome.InvalidConfiguration, loaded.ErrorCode, loaded.Message, null);
         }
 
+        if (!MayUse(request, loaded.Configuration))
+        {
+            return Denied();
+        }
+
         var result = await _wireGuardClientService.DisconnectAsync(loaded.Configuration, cancellationToken);
         return new PrivilegedResponse(result.Success, result.Outcome, result.ErrorCode, result.UserSafeMessage, null);
     }
@@ -59,6 +69,11 @@ public sealed class ClientAgentServiceFoundation : IPrivilegedOperationHandler
         if (!loaded.Success || loaded.Configuration is null)
         {
             return new PrivilegedResponse(false, WireGuardOutcome.InvalidConfiguration, loaded.ErrorCode, loaded.Message, null);
+        }
+
+        if (!MayUse(request, loaded.Configuration))
+        {
+            return Denied();
         }
 
         var result = await _wireGuardClientService.GetStatusAsync(loaded.Configuration, cancellationToken);
@@ -87,6 +102,15 @@ public sealed class ClientAgentServiceFoundation : IPrivilegedOperationHandler
                 null);
         }
 
+        // The id derives from non-secret values, so importing must not let one user replace another user's entry.
+        var existing = await _configurationStore.LoadAsync(parsed.Configuration.ClientId, cancellationToken);
+        if (existing is { Success: true, Configuration: { } current } && !MayUse(request, current))
+        {
+            return Denied();
+        }
+
+        parsed.Configuration.OwnerSid = existing.Configuration?.OwnerSid ?? request.Caller?.Sid;
+
         var stored = await _configurationStore.SaveAsync(parsed.Configuration, parsed.PrivateKey, cancellationToken);
         if (!stored.Success)
         {
@@ -101,4 +125,10 @@ public sealed class ClientAgentServiceFoundation : IPrivilegedOperationHandler
 
         return new PrivilegedResponse(true, WireGuardOutcome.Unknown, null, null, null, summary);
     }
+
+    private static bool MayUse(PrivilegedRequest request, SecureTunnel.Client.Core.Models.ClientConfiguration configuration) =>
+        request.Caller?.MayUse(configuration.OwnerSid) ?? true;
+
+    private static PrivilegedResponse Denied() =>
+        new(false, WireGuardOutcome.AccessDenied, "AccessDenied", "This configuration belongs to another user of this computer.", null);
 }

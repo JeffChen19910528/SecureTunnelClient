@@ -24,4 +24,8 @@
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.0" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="SecureTunnel.Client.Agent.Tests" />
+  </ItemGroup>
+
 </Project>

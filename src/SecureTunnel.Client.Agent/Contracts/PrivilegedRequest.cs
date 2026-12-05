@@ -9,7 +9,11 @@ namespace SecureTunnel.Client.Agent.Contracts;
 /// handler method on <see cref="IPrivilegedOperationHandler"/>, not a new
 /// code path that parses arbitrary input.
 /// </summary>
-public abstract record PrivilegedRequest(string ClientId);
+public abstract record PrivilegedRequest(string ClientId)
+{
+    /// <summary>Set by the pipe server. Null only for in-process callers, which are already inside the trust boundary.</summary>
+    public CallerIdentity? Caller { get; init; }
+}
 
 public sealed record ConnectRequest(string ClientId) : PrivilegedRequest(ClientId);
 
