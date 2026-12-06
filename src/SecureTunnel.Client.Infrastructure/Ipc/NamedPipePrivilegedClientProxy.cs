@@ -1,4 +1,5 @@
 using System.IO.Pipes;
+using System.Security.Principal;
 using System.Text.Json;
 using SecureTunnel.Client.Core.Client;
 using SecureTunnel.Client.Core.Client.Ipc;
@@ -18,6 +19,31 @@ namespace SecureTunnel.Client.Infrastructure.Ipc;
 /// </summary>
 public sealed class NamedPipePrivilegedClientProxy : IPrivilegedClientService
 {
+    private readonly Func<SecurityIdentifier, bool> _isTrustedServerOwner;
+
+    /// <summary>Production constructor: the pipe must be owned by SYSTEM or Administrators.</summary>
+    public NamedPipePrivilegedClientProxy() : this(IsPrivilegedOwner)
+    {
+    }
+
+    /// <param name="isTrustedServerOwner">
+    /// Decides whether the owner of the connected pipe may receive requests. Injectable for tests that host a
+    /// fake server as an ordinary user.
+    /// </param>
+    public NamedPipePrivilegedClientProxy(Func<SecurityIdentifier, bool> isTrustedServerOwner)
+    {
+        _isTrustedServerOwner = isTrustedServerOwner;
+    }
+
+    /// <summary>
+    /// The import request carries the full configuration text (including the private key), so the peer must be
+    /// the real Agent, not a look-alike. A pipe created by an unprivileged process is owned by that user; the
+    /// Agent service runs as LocalSystem, so its pipe is owned by SYSTEM or Administrators.
+    /// </summary>
+    public static bool IsPrivilegedOwner(SecurityIdentifier owner) =>
+        owner.IsWellKnown(WellKnownSidType.LocalSystemSid) ||
+        owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+
     public Task<PrivilegedClientResult> ValidateConfigurationAsync(string rawConfigText, CancellationToken cancellationToken) =>
         SendAsync(new PipeRequestEnvelope("ValidateConfiguration", ClientId: string.Empty, rawConfigText), cancellationToken);
 
@@ -30,7 +56,7 @@ public sealed class NamedPipePrivilegedClientProxy : IPrivilegedClientService
     public Task<PrivilegedClientResult> GetStatusAsync(string clientId, CancellationToken cancellationToken) =>
         SendAsync(new PipeRequestEnvelope("Status", clientId, RawConfigText: null), cancellationToken);
 
-    private static async Task<PrivilegedClientResult> SendAsync(PipeRequestEnvelope request, CancellationToken cancellationToken)
+    private async Task<PrivilegedClientResult> SendAsync(PipeRequestEnvelope request, CancellationToken cancellationToken)
     {
         using var callCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         callCts.CancelAfter(TimeSpan.FromMilliseconds(PipeProtocol.ClientCallTimeoutMs));
@@ -52,6 +78,12 @@ public sealed class NamedPipePrivilegedClientProxy : IPrivilegedClientService
         catch (UnauthorizedAccessException)
         {
             return new PrivilegedClientResult(false, WireGuardOutcome.AccessDenied, "AccessDenied", "Access to the SecureTunnel Connect service was denied.", null);
+        }
+
+        if (!IsServerTrusted(client))
+        {
+            return new PrivilegedClientResult(false, WireGuardOutcome.AccessDenied, "UntrustedServer",
+                "The SecureTunnel Connect service could not be verified, so nothing was sent.", null);
         }
 
         try
@@ -94,6 +126,20 @@ public sealed class NamedPipePrivilegedClientProxy : IPrivilegedClientService
         catch (JsonException)
         {
             return new PrivilegedClientResult(false, WireGuardOutcome.InvalidRequest, "InvalidResponse", "The service returned an unreadable response.", null);
+        }
+    }
+
+    private bool IsServerTrusted(NamedPipeClientStream client)
+    {
+        try
+        {
+            var owner = client.GetAccessControl().GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+            return owner is not null && _isTrustedServerOwner(owner);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or InvalidOperationException or PlatformNotSupportedException)
+        {
+            // Cannot prove who owns the pipe -> do not send the configuration.
+            return false;
         }
     }
 

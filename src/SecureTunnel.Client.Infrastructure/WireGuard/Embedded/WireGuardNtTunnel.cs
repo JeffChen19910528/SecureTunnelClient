@@ -84,7 +84,8 @@ public sealed class WireGuardNtTunnel : IWireGuardNativeTunnel, IDisposable
             return new NativeTunnelResult(false, "InvalidConfiguration", ex.Message);
         }
 
-        if (allowed.Any(n => n.PrefixLength == 0))
+        // Prefix < 8 (v4) / < 16 (v6) is refused too: 0.0.0.0/1 + 128.0.0.0/1 is a full tunnel in disguise.
+        if (allowed.Any(n => n.BaseAddress.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? n.PrefixLength < 8 : n.PrefixLength < 16))
         {
             // A full tunnel needs an endpoint-bypass route to avoid routing the handshake into the tunnel.
             return new NativeTunnelResult(false, "FullTunnelUnsupported", "AllowedIPs of 0.0.0.0/0 or ::/0 are not supported; list the protected networks instead.");

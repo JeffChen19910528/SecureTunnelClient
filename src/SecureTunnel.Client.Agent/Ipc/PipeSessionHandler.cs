@@ -22,6 +22,10 @@ public sealed class PipeSessionHandler
 {
     private readonly IPrivilegedOperationDispatcher _dispatcher;
 
+    // Sessions are served concurrently so a slow or silent local client cannot block everyone else, but the
+    // privileged operations themselves (adapter/route/config changes) stay strictly one at a time.
+    private readonly SemaphoreSlim _operationGate = new(1, 1);
+
     public PipeSessionHandler(IPrivilegedOperationDispatcher dispatcher)
     {
         _dispatcher = dispatcher;
@@ -29,15 +33,34 @@ public sealed class PipeSessionHandler
 
     public async Task HandleAsync(Stream pipeStream, CancellationToken cancellationToken)
     {
-        using var operationCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        operationCts.CancelAfter(TimeSpan.FromMilliseconds(PipeProtocol.ServerOperationTimeoutMs));
-
         PipeResponseEnvelope response;
+        var requestReceived = false;
 
         try
         {
-            var requestJson = await PipeFraming.ReadFrameAsync(pipeStream, operationCts.Token);
-            response = await HandleRequestJsonAsync(requestJson, operationCts.Token);
+            // Phase 1: reading the request is bounded tightly. An unauthenticated local client that connects and
+            // then stalls only holds a session slot for a few seconds.
+            string requestJson;
+            using (var readCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            {
+                readCts.CancelAfter(TimeSpan.FromMilliseconds(PipeProtocol.ServerReadWriteTimeoutMs));
+                requestJson = await PipeFraming.ReadFrameAsync(pipeStream, readCts.Token);
+            }
+
+            requestReceived = true;
+
+            // Phase 2: the (possibly slow) privileged operation, serialised and bounded separately.
+            using var operationCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            operationCts.CancelAfter(TimeSpan.FromMilliseconds(PipeProtocol.ServerOperationTimeoutMs));
+            await _operationGate.WaitAsync(operationCts.Token);
+            try
+            {
+                response = await HandleRequestJsonAsync(requestJson, operationCts.Token);
+            }
+            finally
+            {
+                _operationGate.Release();
+            }
         }
         catch (PipeMessageTooLargeException)
         {
@@ -46,6 +69,12 @@ public sealed class PipeSessionHandler
         catch (JsonException)
         {
             response = ErrorResponse(WireGuardOutcome.InvalidRequest, "InvalidRequest", "The request could not be parsed.");
+        }
+        catch (OperationCanceledException) when (!requestReceived && !cancellationToken.IsCancellationRequested)
+        {
+            // The client connected but never sent a complete request. Nobody is listening for a reply (and on
+            // an unbuffered pipe a write would just block), so drop the session immediately.
+            return;
         }
         catch (OperationCanceledException)
         {
@@ -56,15 +85,28 @@ public sealed class PipeSessionHandler
             // Client disconnected mid-request; nothing to write back to.
             return;
         }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Never leak exception text across the pipe, and never let one bad request escape the session.
+            response = ErrorResponse(WireGuardOutcome.Unknown, "InternalError", "The request could not be completed.");
+        }
 
         try
         {
+            // Bounded write: with an unbuffered pipe, a client that sends a request and never reads the reply
+            // would otherwise pin this session (and its slot) forever.
+            using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            writeCts.CancelAfter(TimeSpan.FromMilliseconds(PipeProtocol.ServerReadWriteTimeoutMs));
             var responseJson = JsonSerializer.Serialize(response, PipeJsonOptions.Default);
-            await PipeFraming.WriteFrameAsync(pipeStream, responseJson, cancellationToken);
+            await PipeFraming.WriteFrameAsync(pipeStream, responseJson, writeCts.Token);
         }
         catch (IOException)
         {
             // Client disconnected before the response could be delivered.
+        }
+        catch (OperationCanceledException)
+        {
+            // Client never drained the response within the write timeout; drop the session.
         }
     }
 

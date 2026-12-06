@@ -114,9 +114,16 @@ public sealed class WireGuardConfigTextParser : IClientConfigurationParser
         else
         {
             var candidates = allowedIPsRaw.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-            if (candidates.Length == 0 || candidates.Any(c => !IsValidCidrOrIpList(c)))
+            if (candidates.Length == 0 || candidates.Length > 256 || candidates.Any(c => !IsValidCidrOrIpList(c)))
             {
                 validation.AddError("Peer.AllowedIPs", "AllowedIPs contains an invalid IP/CIDR entry.");
+            }
+            else if (candidates.Any(IsFullTunnelPrefix))
+            {
+                // 0.0.0.0/0 and ::/0 are refused downstream; so are their split forms (0.0.0.0/1 + 128.0.0.0/1),
+                // which would route all traffic into the tunnel just the same.
+                validation.AddError("Peer.AllowedIPs", "AllowedIPs may not route (nearly) all traffic through the tunnel.",
+                    "List the specific protected networks instead (prefix /8 or longer for IPv4, /16 or longer for IPv6).");
             }
             else
             {
@@ -145,13 +152,13 @@ public sealed class WireGuardConfigTextParser : IClientConfigurationParser
         int? persistentKeepalive = null;
         if (peerValues.TryGetValue("PersistentKeepalive", out var keepaliveRaw) && !string.IsNullOrWhiteSpace(keepaliveRaw))
         {
-            if (int.TryParse(keepaliveRaw, out var parsedKeepalive) && parsedKeepalive >= 0)
+            if (int.TryParse(keepaliveRaw, out var parsedKeepalive) && parsedKeepalive is >= 0 and <= 65535)
             {
                 persistentKeepalive = parsedKeepalive;
             }
             else
             {
-                validation.AddError("Peer.PersistentKeepalive", "PersistentKeepalive must be a non-negative integer.");
+                validation.AddError("Peer.PersistentKeepalive", "PersistentKeepalive must be an integer between 0 and 65535.");
             }
         }
 
@@ -159,18 +166,22 @@ public sealed class WireGuardConfigTextParser : IClientConfigurationParser
         if (interfaceValues.TryGetValue("DNS", out var dnsRaw) && !string.IsNullOrWhiteSpace(dnsRaw))
         {
             dnsServers = dnsRaw.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).ToList();
+            if (dnsServers.Count > 8 || dnsServers.Any(d => !IPAddress.TryParse(d, out _) || d.Contains('/')))
+            {
+                validation.AddError("Interface.DNS", "DNS must be a list of at most 8 IP addresses.");
+            }
         }
 
         int? mtu = null;
         if (interfaceValues.TryGetValue("MTU", out var mtuRaw) && !string.IsNullOrWhiteSpace(mtuRaw))
         {
-            if (int.TryParse(mtuRaw, out var parsedMtu) && parsedMtu > 0)
+            if (int.TryParse(mtuRaw, out var parsedMtu) && parsedMtu is >= 576 and <= 9000)
             {
                 mtu = parsedMtu;
             }
             else
             {
-                validation.AddError("Interface.MTU", "MTU must be a positive integer.");
+                validation.AddError("Interface.MTU", "MTU must be an integer between 576 and 9000.");
             }
         }
 
@@ -308,6 +319,17 @@ public sealed class WireGuardConfigTextParser : IClientConfigurationParser
     {
         Span<byte> buffer = stackalloc byte[value.Length];
         return Convert.TryFromBase64String(value, buffer, out _);
+    }
+
+    private static bool IsFullTunnelPrefix(string cidr)
+    {
+        var slash = cidr.IndexOf('/');
+        if (slash < 0 || !int.TryParse(cidr[(slash + 1)..], out var prefix) || !IPAddress.TryParse(cidr[..slash], out var ip))
+        {
+            return false;
+        }
+
+        return ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? prefix < 8 : prefix < 16;
     }
 
     private static bool IsValidCidrOrIpList(string value)

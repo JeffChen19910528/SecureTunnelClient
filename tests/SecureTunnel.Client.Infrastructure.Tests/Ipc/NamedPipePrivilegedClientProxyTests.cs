@@ -34,7 +34,7 @@ public class NamedPipePrivilegedClientProxyTests
             ready);
         await ready.Task;
 
-        var proxy = new NamedPipePrivilegedClientProxy();
+        var proxy = new NamedPipePrivilegedClientProxy(_ => true);
         var result = await proxy.ConnectAsync("client-1", CancellationToken.None);
         await serverTask;
 
@@ -51,7 +51,7 @@ public class NamedPipePrivilegedClientProxyTests
             ready);
         await ready.Task;
 
-        var proxy = new NamedPipePrivilegedClientProxy();
+        var proxy = new NamedPipePrivilegedClientProxy(_ => true);
         var result = await proxy.DisconnectAsync("client-1", CancellationToken.None);
         await serverTask;
 
@@ -67,7 +67,7 @@ public class NamedPipePrivilegedClientProxyTests
             ready);
         await ready.Task;
 
-        var proxy = new NamedPipePrivilegedClientProxy();
+        var proxy = new NamedPipePrivilegedClientProxy(_ => true);
         var result = await proxy.GetStatusAsync("client-1", CancellationToken.None);
         await serverTask;
 
@@ -84,7 +84,7 @@ public class NamedPipePrivilegedClientProxyTests
             ready);
         await ready.Task;
 
-        var proxy = new NamedPipePrivilegedClientProxy();
+        var proxy = new NamedPipePrivilegedClientProxy(_ => true);
         var result = await proxy.ValidateConfigurationAsync("not a real config", CancellationToken.None);
         await serverTask;
 
@@ -97,11 +97,53 @@ public class NamedPipePrivilegedClientProxyTests
     {
         // No fake server is started at all - this is the "service isn't
         // running" scenario.
-        var proxy = new NamedPipePrivilegedClientProxy();
+        var proxy = new NamedPipePrivilegedClientProxy(_ => true);
 
         var result = await proxy.GetStatusAsync("client-1", CancellationToken.None);
 
         Assert.False(result.Success);
         Assert.Equal(Core.WireGuard.WireGuardOutcome.ServiceUnavailable, result.Outcome);
+    }
+}
+
+/// <summary>Pipe-squatting defence: the configuration (with its private key) must never reach an unprivileged server.</summary>
+public class NamedPipeServerIdentityTests
+{
+    private static bool RunningElevated()
+    {
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        return new System.Security.Principal.WindowsPrincipal(identity).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+    }
+
+    [PipeFact]
+    public async Task ProductionProxy_RefusesToSendToPipeOwnedByOrdinaryUser()
+    {
+        // An elevated test process creates the pipe as Administrators, which production would (rightly) trust.
+        if (RunningElevated()) return;
+
+        using var server = new NamedPipeServerStream(PipeProtocol.PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        var accepted = server.WaitForConnectionAsync();
+
+        var result = await new NamedPipePrivilegedClientProxy().ValidateConfigurationAsync("PrivateKey = secret", CancellationToken.None);
+        await accepted;
+
+        Assert.False(result.Success);
+        Assert.Equal("UntrustedServer", result.ErrorCode);
+
+        // The "secret" must not have been written to the impostor at all.
+        var buffer = new byte[16];
+        using var cts = new CancellationTokenSource(300);
+        var read = 0;
+        try { read = await server.ReadAsync(buffer, cts.Token); } catch (OperationCanceledException) { }
+        Assert.Equal(0, read);
+    }
+
+    [Fact]
+    public void IsPrivilegedOwner_TrustsOnlySystemAndAdministrators()
+    {
+        Assert.True(NamedPipePrivilegedClientProxy.IsPrivilegedOwner(new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null)));
+        Assert.True(NamedPipePrivilegedClientProxy.IsPrivilegedOwner(new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null)));
+        Assert.False(NamedPipePrivilegedClientProxy.IsPrivilegedOwner(new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinUsersSid, null)));
+        Assert.False(NamedPipePrivilegedClientProxy.IsPrivilegedOwner(new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.WorldSid, null)));
     }
 }
